@@ -1,6 +1,8 @@
-import { desc, eq, inArray } from "drizzle-orm";
+import { and, desc, eq, getTableColumns, isNull, sql } from "drizzle-orm";
 import { getDb } from "../../../db";
-import { orderItems, orders } from "../../../db/schema";
+import { orderItems, orders, versions } from "../../../db/schema";
+
+import { z } from "zod";
 
 type ItemInput = {
   product?: string;
@@ -17,21 +19,21 @@ function message(error: unknown) {
     : text;
 }
 
-export async function GET() {
+export async function GET(request: Request) {
   try {
     const db = getDb();
+    const historyId = new URL(request.url).searchParams.get("history");
+    if (historyId !== null) {
+      const history = await db.select().from(versions)
+        .where(eq(versions.orderId, Number(historyId))).orderBy(desc(versions.id));
+      return Response.json({ history }, { headers: { "Cache-Control": "private, no-store" } });
+    }
     const rows = await db
       .select()
       .from(orders)
-      .orderBy(desc(orders.createdAt), desc(orders.id))
-      .limit(500);
-    const ids = rows.map((row) => row.id);
-    const items = ids.length
-      ? await db
-          .select()
-          .from(orderItems)
-          .where(inArray(orderItems.orderId, ids))
-      : [];
+      .where(isNull(orders.deletedAt))
+      .orderBy(desc(orders.createdAt), desc(orders.id));
+    const items = await db.select().from(orderItems).orderBy(orderItems.id);
     return Response.json(
       {
         orders: rows.map((row) => ({
@@ -138,74 +140,112 @@ export async function POST(request: Request) {
   }
 }
 
-export async function PATCH(request: Request) {
+const nonnegative = z.number().int().nonnegative();
+const orderKey = z.number().int().positive();
+const statuses = z.enum(["Chưa thanh toán", "Đã thanh toán", "Đang giao", "Hoàn thành", "Hủy đơn"]);
+const editSchema = z.object({
+  id: orderKey, revision: orderKey, customerName: z.string().trim().min(1),
+  phone: z.string(), address: z.string(), salesChannel: z.string(),
+  paymentMethod: z.string(), status: statuses, discount: nonnegative,
+  shippingFee: nonnegative, paid: nonnegative, note: z.string(),
+  items: z.array(z.object({
+    id: orderKey.optional(), product: z.string().trim().min(1), detail: z.string(),
+    quantity: orderKey, unitPrice: nonnegative, discount: nonnegative,
+  })).min(1),
+});
+
+// A missing or stale order yields NULL for the required snapshot column.
+// D1 then rolls back the entire batch, including both audit entries.
+function snapshot(id: number, revision: number, phase: "before" | "after", operationId: string) {
+  const pairs = (columns: ReturnType<typeof getTableColumns>) => sql.join(
+    Object.entries(columns).map(([key, column]) => sql`${key}, ${column}`), sql`, `,
+  );
+  const { orderId: _parent, ...itemColumns } = getTableColumns(orderItems);
+  const items = sql`(SELECT json_group_array(json(item)) FROM (
+    SELECT json_object(${pairs(itemColumns)}) AS item FROM ${orderItems}
+    WHERE ${orderItems.orderId} = ${orders.id} ORDER BY ${orderItems.id}
+  ))`;
+  return getDb().insert(versions).values({
+    orderId: id, operationId, phase, createdAt: new Date().toISOString(),
+    snapshot: sql`(SELECT json_object(${pairs(getTableColumns(orders))}, 'items', json(${items}))
+      FROM ${orders} WHERE ${orders.id} = ${id} AND ${orders.revision} = ${revision}
+      ${phase === "before" ? sql`AND ${orders.deletedAt} IS NULL` : sql``})`,
+  });
+}
+function mutationError(error: unknown) {
+  const cause = error instanceof Error && error.cause instanceof Error ? error.cause.message : "";
+  if ((String(error) + cause).includes("order_versions.snapshot"))
+    return Response.json({error: "Đơn đã thay đổi. Hãy mở lại đơn mới nhất trước khi sửa."}, {status: 409});
+  return Response.json({error: "Không lưu được thay đổi. Hãy tải lại lịch sử rồi thử lại."}, {status: 500});
+}
+
+export async function PUT(request: Request) {
+  const parsed = editSchema.safeParse(await request.json().catch(() => null));
+  if (!parsed.success) return Response.json({error: "Kiểm tra tên khách, sản phẩm, số lượng và số tiền."}, {status: 400});
+  const {id, revision, items, ...fields} = parsed.data;
+  const db = getDb();
+  const op = crypto.randomUUID();
+  const lines = items.map(item => ({
+    ...item, orderId: id, lineTotal: Math.max(0, item.quantity * item.unitPrice - item.discount),
+  }));
+  const subtotal = lines.reduce((sum, line) => sum + line.lineTotal, 0);
+  const total = Math.max(0, subtotal - fields.discount + fields.shippingFee);
   try {
-    const payload = (await request.json()) as {
-      id?: number;
-      status?: string;
-      paid?: number;
-    };
-    if (!payload.id)
-      return Response.json({ error: "Thiếu mã đơn hàng." }, { status: 400 });
-    const db = getDb();
-    const [current] = await db
-      .select()
-      .from(orders)
-      .where(eq(orders.id, payload.id))
-      .limit(1);
-    if (!current)
-      return Response.json(
-        { error: "Không tìm thấy đơn hàng." },
-        { status: 404 },
-      );
-    const paid =
-      payload.paid === undefined
-        ? current.paid
-        : Math.max(0, Number(payload.paid));
-    const status = payload.status?.trim() || current.status;
-    const [updated] = await db
-      .update(orders)
-      .set({
-        status,
-        paid,
-        debt: Math.max(0, current.total - paid),
-      })
-      .where(eq(orders.id, payload.id))
-      .returning();
-    return Response.json({ order: updated });
-  } catch (error) {
-    return Response.json({ error: message(error) }, { status: 500 });
-  }
+    const existing = await db.select({id: orderItems.id}).from(orderItems).where(eq(orderItems.orderId, id));
+    const validIds = new Set(existing.map(line => line.id));
+    if (lines.some(line => line.id !== undefined && !validIds.delete(line.id)))
+      return Response.json({error: "Dòng sản phẩm đã thay đổi. Hãy mở lại đơn."}, {status: 409});
+    const [, updated] = await db.batch([
+      snapshot(id, revision, "before", op),
+      db.update(orders).set({...fields, subtotal, total, debt: Math.max(0, total - fields.paid), revision: revision + 1})
+        .where(eq(orders.id, id)).returning(),
+      db.delete(orderItems).where(eq(orderItems.orderId, id)),
+      ...lines.map(line => db.insert(orderItems).values(line)),
+      snapshot(id, revision + 1, "after", op),
+    ]);
+    return Response.json({order: updated[0]});
+  } catch (e) { return mutationError(e); }
+}
+
+export async function PATCH(request: Request) {
+  const parsed = z.object({id: orderKey, revision: orderKey.optional(), status: statuses.optional(),
+    paid: nonnegative.optional()}).safeParse(await request.json().catch(() => null));
+  if (!parsed.success) return Response.json({error: "Trạng thái hoặc số tiền không hợp lệ."}, {status: 400});
+  const {id, status, paid} = parsed.data;
+  const db = getDb();
+  const [current] = await db.select().from(orders).where(and(eq(orders.id, id), isNull(orders.deletedAt)));
+  if (!current) return Response.json({error: "Không tìm thấy đơn hàng."}, {status: 404});
+  const revision = parsed.data.revision ?? current.revision;
+  const op = crypto.randomUUID();
+  try {
+    const [, updated] = await db.batch([
+      snapshot(id, revision, "before", op),
+      db.update(orders).set({ status, paid, debt: Math.max(0, current.total - (paid ?? current.paid)), revision: revision + 1 })
+        .where(eq(orders.id, id)).returning(),
+      snapshot(id, revision + 1, "after", op),
+    ]);
+    return Response.json({order: updated[0]});
+  } catch (e) { return mutationError(e); }
 }
 
 export async function DELETE(request: Request) {
+  const params = new URL(request.url).searchParams;
+  const id = Number(params.get("id"));
+  if (!Number.isSafeInteger(id) || id <= 0) return Response.json({error: "Mã đơn không hợp lệ."}, {status: 400});
+  const db = getDb();
+  const [current] = await db.select().from(orders).where(and(eq(orders.id, id), isNull(orders.deletedAt)));
+  if (!current) return Response.json({error: "Không tìm thấy đơn hàng."}, {status: 404});
+  if (current.status !== "Hủy đơn") return Response.json({error: "Chỉ có thể xóa đơn đã hủy."}, {status: 409});
+  const revision = Number(params.get("revision") ?? current.revision);
+  if (revision !== current.revision) return Response.json({error: "Đơn đã thay đổi. Hãy mở lại lịch sử."}, {status: 409});
+  const op = crypto.randomUUID();
   try {
-    const id = Number(new URL(request.url).searchParams.get("id"));
-    if (!Number.isInteger(id) || id <= 0)
-      return Response.json(
-        { error: "Mã đơn hàng không hợp lệ." },
-        { status: 400 },
-      );
-    const db = getDb();
-    const [current] = await db
-      .select()
-      .from(orders)
-      .where(eq(orders.id, id))
-      .limit(1);
-    if (!current)
-      return Response.json(
-        { error: "Không tìm thấy đơn hàng." },
-        { status: 404 },
-      );
-    if (current.status !== "Hủy đơn")
-      return Response.json(
-        { error: "Chỉ có thể xóa đơn đã hủy." },
-        { status: 409 },
-      );
-    await db.delete(orderItems).where(eq(orderItems.orderId, id));
-    await db.delete(orders).where(eq(orders.id, id));
-    return Response.json({ deleted: true, id });
-  } catch (error) {
-    return Response.json({ error: message(error) }, { status: 500 });
-  }
+    await db.batch([
+      snapshot(id, revision, "before", op),
+      db.update(orders).set({ deletedAt: new Date().toISOString(), revision: revision + 1 })
+        .where(and(eq(orders.id, id), eq(orders.status, "Hủy đơn"), isNull(orders.deletedAt))),
+      snapshot(id, revision + 1, "after", op),
+    ]);
+    return Response.json({deleted: true, id});
+  } catch (e) { return mutationError(e); }
 }

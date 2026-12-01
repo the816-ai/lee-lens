@@ -9,6 +9,7 @@ import {
   Eye,
   History,
   PackagePlus,
+  Pencil,
   Printer,
   Plus,
   Search,
@@ -42,7 +43,8 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 
-const products = ["Lens", "Nước ngâm", "Nước nhỏ mắt", "Cốc lens", "Khay lens"];
+const lensProducts = ["Lens", "Lens Khóa trục"];
+const products = [...lensProducts, "Nước ngâm", "Nước nhỏ mắt", "Cốc lens", "Khay lens"];
 const statuses = [
   "Chưa thanh toán",
   "Đã thanh toán",
@@ -51,6 +53,7 @@ const statuses = [
   "Hủy đơn",
 ];
 type Item = {
+  id?: number;
   product: string;
   detail: string;
   quantity: number;
@@ -59,6 +62,7 @@ type Item = {
 };
 type Order = {
   id: number;
+  revision: number;
   orderCode: string;
   customerName: string;
   phone: string;
@@ -101,6 +105,10 @@ const vietnamDate = (value: string) =>
   parseOrderDate(value).toLocaleDateString("vi-VN", {
     timeZone: VIETNAM_TIME_ZONE,
   });
+function formatReportMonth(month: string) {
+  const [year, number] = month.split("-");
+  return `Tháng ${Number(number)} năm ${year}`;
+}
 const vietnamDateTime = (value: string) =>
   parseOrderDate(value).toLocaleString("vi-VN", {
     timeZone: VIETNAM_TIME_ZONE,
@@ -115,10 +123,16 @@ const blankItem = (): Item => ({
 });
 
 export default function Home() {
+  const [tab, setTab] = useState("sale");
+  const [editing, setEditing] = useState<Order | null>(null);
+  const [historyOrder, setHistoryOrder] = useState<Order | null>(null);
   const [orders, setOrders] = useState<Order[]>([]);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [search, setSearch] = useState("");
+  const [allMonths, setAllMonths] = useState(true);
+  const [reportMonth, setReportMonth] = useState("");
+  const [restoring, setRestoring] = useState(false);
   const [invoiceOrder, setInvoiceOrder] = useState<Order | null>(null);
   const [creatingInvoiceImage, setCreatingInvoiceImage] = useState(false);
   const invoiceRef = useRef<HTMLDivElement>(null);
@@ -140,6 +154,7 @@ export default function Home() {
     note: "",
   });
   const [items, setItems] = useState<Item[]>([blankItem()]);
+  const draft = useRef<{customer: typeof customer; meta: typeof meta; items: Item[]} | null>(null);
 
   const loadOrders = async () => {
     setLoading(true);
@@ -147,7 +162,7 @@ export default function Home() {
       const response = await fetch(`/api/orders?refresh=${Date.now()}`, {
         cache: "no-store",
       });
-      const data = await response.json();
+      const data = await response.json() as { error?: string; orders: Order[] };
       if (!response.ok) throw new Error(data.error);
       setOrders(data.orders);
     } catch (error) {
@@ -173,32 +188,61 @@ export default function Home() {
   const total = Math.max(0, subtotal - meta.discount + meta.shippingFee);
   const debt = Math.max(0, total - meta.paid);
   useEffect(() => {
-    if (meta.status === "Đã thanh toán" && meta.paid !== total) {
+    if (!editing && meta.status === "Đã thanh toán" && meta.paid !== total) {
       setMeta((current) => ({ ...current, paid: total }));
     }
-  }, [meta.paid, meta.status, total]);
-  const selectedMonthOrders = orders.filter((order) => {
-    return vietnamMonthKey(parseOrderDate(order.createdAt)) === selectedMonth;
-  });
-  const monthOrders = selectedMonthOrders.filter(
+  }, [editing, meta.paid, meta.status, total]);
+  const ordersByMonth = useMemo(() => {
+    const groups = new Map<string, Order[]>();
+    for (const order of orders) {
+      const key = vietnamMonthKey(parseOrderDate(order.createdAt));
+      const group = groups.get(key);
+      if (group) group.push(order);
+      else groups.set(key, [order]);
+    }
+    return groups;
+  }, [orders]);
+  const currentMonth = vietnamMonthKey(new Date());
+  const periodOrders = reportMonth ? ordersByMonth.get(reportMonth) ?? [] : orders;
+  const monthOrders = periodOrders.filter(
     (order) => order.status.trim() === "Hoàn thành",
   );
   const monthRevenue = monthOrders.reduce((sum, order) => sum + order.total, 0);
   const monthPaid = monthOrders.reduce((sum, order) => sum + order.paid, 0);
-  const totalDebt = monthOrders.reduce((sum, order) => sum + order.debt, 0);
-  const [selectedYear, selectedMonthNumber] = selectedMonth.split("-");
-  const monthLabel = new Date(
-    Date.UTC(Number(selectedYear), Number(selectedMonthNumber) - 1, 1, 12),
-  ).toLocaleDateString("vi-VN", {
-    timeZone: VIETNAM_TIME_ZONE,
-    month: "long",
-    year: "numeric",
-  });
-  const filtered = selectedMonthOrders.filter((order) =>
+  const totalDebt = periodOrders
+    .filter(order => !["Hoàn thành", "Hủy đơn"].includes(order.status.trim()))
+    .reduce((sum, order) => sum + order.debt, 0);
+  const historyOrders = allMonths ? orders : ordersByMonth.get(selectedMonth) ?? [];
+  const reportPeriods = [
+    { value: "", label: "Tất cả các tháng" },
+    { value: currentMonth, label: "Tháng hiện tại" },
+    ...Array.from(ordersByMonth.keys()).sort().reverse()
+      .filter(month => month !== currentMonth)
+      .map(month => ({ value: month, label: month.split("-").reverse().join("/") })),
+  ];
+  const filtered = historyOrders.filter((order) =>
     `${order.orderCode} ${order.customerName} ${order.phone}`
       .toLowerCase()
       .includes(search.toLowerCase()),
   );
+  async function restoreBackup(file: File) {
+    setRestoring(true);
+    try {
+      const response = await fetch("/api/backup", {
+        method: "POST", headers: { "Content-Type": "application/json" }, body: file,
+      });
+      if (!response.ok) {
+        const data = await response.json() as { error?: string };
+        throw new Error(data.error ?? "Không nhập được bản sao lưu.");
+      }
+      await loadOrders();
+      toast.success("Đã nhập bản sao lưu.");
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "Không nhập được bản sao lưu.");
+    } finally {
+      setRestoring(false);
+    }
+  }
   useEffect(() => {
     const context = (
       document as unknown as {
@@ -218,7 +262,7 @@ export default function Home() {
           name: "read_sales_summary",
           title: "Xem tổng quan bán hàng",
           description:
-            "Đọc tổng doanh thu, số tiền đã thu, số đơn và công nợ của tháng đang chọn.",
+            "Đọc doanh thu và số đơn hoàn thành trong kỳ đang xem. Công nợ lấy từ đơn chưa hoàn thành và chưa hủy.",
           inputSchema: {
             type: "object",
             properties: {},
@@ -230,14 +274,14 @@ export default function Home() {
             monthPaid,
             monthOrders: monthOrders.length,
             totalDebt,
-            selectedMonth,
+            selectedMonth: reportMonth || "all",
           }),
         },
         { signal: lifecycle.signal },
       ),
     ).catch(() => undefined);
     return () => lifecycle.abort();
-  }, [monthRevenue, monthPaid, monthOrders.length, totalDebt, selectedMonth]);
+  }, [monthRevenue, monthPaid, monthOrders.length, totalDebt, reportMonth]);
   const updateItem = (index: number, patch: Partial<Item>) =>
     setItems((old) =>
       old.map((item, i) => (i === index ? { ...item, ...patch } : item)),
@@ -255,13 +299,33 @@ export default function Home() {
     });
     setItems([blankItem()]);
   };
+  function startEdit(order: Order) {
+    draft.current = { customer, meta, items };
+    setEditing(order);
+    setCustomer({name: order.customerName, address: order.address, phone: order.phone});
+    const {salesChannel, paymentMethod, status, discount, shippingFee, paid, note} = order;
+    setMeta({salesChannel, paymentMethod, status, discount, shippingFee, paid, note});
+    setItems(order.items.map(item => ({...item})));
+    setTab("sale");
+  }
+  function finishEdit() {
+    if (draft.current) {
+      setCustomer(draft.current.customer);
+      setMeta(draft.current.meta);
+      setItems(draft.current.items);
+      draft.current = null;
+    }
+    setEditing(null);
+    setTab("history");
+  }
   const saveOrder = async () => {
     setSaving(true);
     try {
       const response = await fetch("/api/orders", {
-        method: "POST",
+        method: editing ? "PUT" : "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({
+          ...(editing && {id: editing.id, revision: editing.revision}),
           customerName: customer.name,
           phone: customer.phone,
           address: customer.address,
@@ -269,8 +333,15 @@ export default function Home() {
           items,
         }),
       });
-      const data = await response.json();
+      const data = await response.json() as { error?: string; order: Order };
+      if (response.status === 409) await loadOrders();
       if (!response.ok) throw new Error(data.error);
+      if (editing) {
+        toast.success(`Đã cập nhật đơn ${data.order.orderCode}`);
+        finishEdit();
+        await loadOrders();
+        return;
+      }
       setInvoiceOrder({
         ...data.order,
         createdAt: data.order.createdAt ?? new Date().toISOString(),
@@ -294,20 +365,22 @@ export default function Home() {
       setSaving(false);
     }
   };
-  const updateOrderStatus = async (id: number, status: string) => {
+  const updateOrderStatus = async (orderToUpdate: Order, status: string) => {
+    const {id, revision} = orderToUpdate;
     try {
       const response = await fetch("/api/orders", {
         method: "PATCH",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ id, status }),
+        body: JSON.stringify({ id, revision, status }),
       });
-      const data = await response.json();
+      const data = await response.json() as { error?: string; order: Order };
       if (!response.ok) throw new Error(data.error);
       setOrders((current) =>
         current.map((order) =>
           order.id === id
             ? {
                 ...order,
+                revision: data.order.revision,
                 status: data.order.status,
                 paid: data.order.paid,
                 debt: data.order.debt,
@@ -325,14 +398,15 @@ export default function Home() {
       toast.error(
         error instanceof Error ? error.message : "Không cập nhật được đơn hàng",
       );
+      await loadOrders();
     }
   };
-  const deleteOrder = async (id: number, orderCode: string) => {
+  const deleteOrder = async ({id, orderCode, revision}: Order) => {
     try {
-      const response = await fetch(`/api/orders?id=${id}`, {
+      const response = await fetch(`/api/orders?id=${id}&revision=${revision}`, {
         method: "DELETE",
       });
-      const data = await response.json();
+      const data = await response.json() as { error?: string };
       if (!response.ok) throw new Error(data.error);
       toast.success(`Đã xóa đơn ${orderCode}`);
       await loadOrders();
@@ -340,6 +414,7 @@ export default function Home() {
       toast.error(
         error instanceof Error ? error.message : "Không xóa được đơn hàng",
       );
+      await loadOrders();
     }
   };
   const copyInvoiceImage = async (order: Order) => {
@@ -421,22 +496,26 @@ export default function Home() {
         </div>
       </header>
       <div className="content-shell mx-auto max-w-[1440px] px-4 py-6 md:px-8 md:py-8">
-        <Tabs defaultValue="sale">
+        <Tabs value={tab} onValueChange={setTab}>
           <TabsList className="nav-tabs mb-6 grid h-auto w-full grid-cols-3 p-1.5 md:w-[560px]">
             <TabsTrigger value="sale" className="gap-2 rounded-xl py-3">
               <ShoppingBag size={17} />
-              Tạo đơn
+              {editing ? "Sửa đơn" : "Tạo đơn"}
             </TabsTrigger>
-            <TabsTrigger value="history" className="gap-2 rounded-xl py-3">
+            <TabsTrigger value="history" disabled={!!editing} className="gap-2 rounded-xl py-3">
               <History size={17} />
               Lịch sử
             </TabsTrigger>
-            <TabsTrigger value="dashboard" className="gap-2 rounded-xl py-3">
+            <TabsTrigger value="dashboard" disabled={!!editing} className="gap-2 rounded-xl py-3">
               <BarChart3 size={17} />
               Doanh thu
             </TabsTrigger>
           </TabsList>
           <TabsContent value="sale">
+            {editing && <div className="panel mb-4 flex items-center justify-between gap-3 p-4">
+              <h2 className="font-bold">Sửa đơn {editing.orderCode}</h2>
+              <Button variant="outline" disabled={saving} onClick={finishEdit}>Hủy chỉnh sửa</Button>
+            </div>}
             <div className="sale-layout grid gap-5 xl:grid-cols-[minmax(0,1fr)_360px]">
               <section className="space-y-5">
                 <div className="customer-card panel">
@@ -519,10 +598,11 @@ export default function Home() {
                               updateItem(index, {
                                 product: e.target.value,
                                 detail:
-                                  e.target.value === "Lens" ? item.detail : "",
+                                  lensProducts.includes(e.target.value) ? item.detail : "",
                               })
                             }
                           >
+                            {!products.includes(item.product) && <option>{item.product}</option>}
                             {products.map((product) => (
                               <option key={product}>{product}</option>
                             ))}
@@ -533,12 +613,12 @@ export default function Home() {
                             type="text"
                             inputMode="decimal"
                             value={item.detail}
-                            disabled={item.product !== "Lens"}
+                            disabled={!lensProducts.includes(item.product)}
                             onChange={(e) =>
                               updateItem(index, { detail: e.target.value })
                             }
                             placeholder={
-                              item.product === "Lens"
+                              lensProducts.includes(item.product)
                                 ? "VD: -2.00"
                                 : "Không áp dụng"
                             }
@@ -651,7 +731,7 @@ export default function Home() {
                         label="Trạng thái thanh toán"
                         value={meta.status}
                         onChange={(value) => setMeta({ ...meta, status: value })}
-                        options={["Chưa thanh toán", "Đã thanh toán"]}
+                        options={editing ? statuses : ["Chưa thanh toán", "Đã thanh toán"]}
                       />
                     </div>
                   </div>
@@ -700,6 +780,7 @@ export default function Home() {
                       alert={debt > 0}
                     />
                   </div>
+                  {editing && <Field label="Ghi chú"><Input value={meta.note} onChange={e => setMeta({...meta, note: e.target.value})} /></Field>}
                   <Button
                     className="save-order-btn mt-1 h-13 w-full text-base font-extrabold"
                     onClick={saveOrder}
@@ -710,7 +791,7 @@ export default function Home() {
                     ) : (
                       <>
                         <Check size={19} />
-                        Lưu đơn &amp; tạo hóa đơn
+                        {editing ? "Lưu thay đổi" : "Lưu đơn & tạo hóa đơn"}
                       </>
                     )}
                   </Button>
@@ -719,6 +800,21 @@ export default function Home() {
             </div>
           </TabsContent>
           <TabsContent value="history">
+            <section className="panel mb-4 flex flex-wrap items-center gap-4 p-5">
+              <h2 className="font-bold">Sao lưu &amp; phục hồi</h2>
+              <a className="underline" href="/api/backup" download="Lee-Lens-backup.json">Tải bản sao lưu</a>
+              {orders.length === 0 && !loading && (
+                <label className="flex flex-wrap items-center gap-2">
+                  {restoring ? "Đang nhập…" : "Nhập bản sao lưu vào shop trống"}
+                  <input type="file" accept=".json,application/json" disabled={restoring}
+                    onChange={event => {
+                      const file = event.currentTarget.files?.[0];
+                      event.currentTarget.value = "";
+                      if (file) void restoreBackup(file);
+                    }} />
+                </label>
+              )}
+            </section>
             <section className="panel overflow-hidden p-0">
               <div className="history-head flex flex-col gap-3 border-b border-slate-200/80 p-6 md:flex-row md:items-center md:justify-between">
                 <div>
@@ -727,13 +823,18 @@ export default function Home() {
                     Lịch sử bán hàng
                   </h2>
                   <p className="mt-1 text-sm font-medium text-slate-500">
-                    {selectedMonthOrders.length} đơn trong {monthLabel}
+                    {historyOrders.length} đơn · {allMonths ? "Tất cả các tháng" : formatReportMonth(selectedMonth)}
                   </p>
                 </div>
                 <div className="history-filters flex flex-col gap-2 sm:flex-row">
+                  <label className="flex items-center gap-2">
+                    <input type="checkbox" checked={allMonths} onChange={e => setAllMonths(e.target.checked)} />
+                    Tất cả các tháng
+                  </label>
                   <Input
                     type="month"
                     className="month-input"
+                    disabled={allMonths}
                     value={selectedMonth}
                     onChange={(e) => setSelectedMonth(e.target.value)}
                     aria-label="Chọn tháng xem lịch sử"
@@ -805,7 +906,7 @@ export default function Home() {
                               .map(
                                 (item) =>
                                   `${item.product}${
-                                    item.product === "Lens" && item.detail
+                                    lensProducts.includes(item.product) && item.detail
                                       ? ` (${item.detail})`
                                       : ""
                                   } ×${item.quantity}`,
@@ -824,7 +925,7 @@ export default function Home() {
                               className={`history-status-select ${order.status === "Hoàn thành" || order.status === "Đã thanh toán" ? "ok" : order.status === "Hủy đơn" ? "cancel" : "pending"}`}
                               value={order.status}
                               onChange={(event) =>
-                                updateOrderStatus(order.id, event.target.value)
+                                updateOrderStatus(order, event.target.value)
                               }
                               aria-label={`Trạng thái đơn ${order.orderCode}`}
                             >
@@ -837,7 +938,10 @@ export default function Home() {
                             {vietnamDate(order.createdAt)}
                           </Td>
                           <Td label="Thao tác">
-                            <div className="order-actions flex flex-wrap gap-2">
+                            <div className="order-actions flex flex-col items-start gap-2">
+                              <Button variant="outline" size="sm" onClick={() => startEdit(order)}>
+                                <Pencil size={15} /> Sửa đơn
+                              </Button>
                               <Button
                                 variant="outline"
                                 size="sm"
@@ -846,6 +950,9 @@ export default function Home() {
                               >
                                 <Printer size={15} />
                                 In đơn
+                              </Button>
+                              <Button variant="outline" size="sm" onClick={() => setHistoryOrder(order)}>
+                                <History size={15} /> Lịch sử sửa
                               </Button>
                               {order.status === "Hủy đơn" && (
                                 <AlertDialog>
@@ -856,7 +963,7 @@ export default function Home() {
                                       className="delete-order-btn"
                                     >
                                       <Trash2 size={15} />
-                                      Xóa
+                                      Xóa đơn
                                     </Button>
                                   </AlertDialogTrigger>
                                   <AlertDialogContent>
@@ -865,9 +972,7 @@ export default function Home() {
                                         Xóa đơn {order.orderCode}?
                                       </AlertDialogTitle>
                                       <AlertDialogDescription>
-                                        Đơn hàng và các sản phẩm trong đơn sẽ bị
-                                        xóa khỏi lịch sử. Doanh thu sẽ được tính
-                                        lại ngay sau đó.
+                                        Đơn đã hủy sẽ được ẩn khỏi lịch sử bán hàng và vẫn có trong bản sao lưu.
                                       </AlertDialogDescription>
                                     </AlertDialogHeader>
                                     <AlertDialogFooter>
@@ -877,7 +982,7 @@ export default function Home() {
                                       <AlertDialogAction
                                         variant="destructive"
                                         onClick={() =>
-                                          deleteOrder(order.id, order.orderCode)
+                                          deleteOrder(order)
                                         }
                                       >
                                         Xóa đơn
@@ -899,8 +1004,8 @@ export default function Home() {
           <TabsContent value="dashboard">
             <div className="revenue-toolbar mb-4 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
               <div>
-                <p className="eyebrow">Báo cáo theo tháng</p>
-                <h2 className="text-xl font-black capitalize">{monthLabel}</h2>
+                <p className="eyebrow">{reportMonth ? "Báo cáo theo tháng" : "Báo cáo doanh thu"}</p>
+                <h2 className="text-xl font-black">{reportMonth ? formatReportMonth(reportMonth) : "Tất cả các tháng"}</h2>
                 <p className="mt-1 text-sm text-slate-500">
                   Chỉ tính đơn có trạng thái Hoàn thành · Đã thanh toán chưa tính đến khi hoàn tất giao
                 </p>
@@ -908,33 +1013,36 @@ export default function Home() {
               <Input
                 type="month"
                 className="month-input"
-                value={selectedMonth}
-                onChange={(e) => setSelectedMonth(e.target.value)}
+                value={reportMonth}
+                onChange={(e) => setReportMonth(e.target.value)}
                 aria-label="Chọn tháng xem doanh thu"
               />
             </div>
-            <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-4">
+            <div className="mb-4 flex flex-wrap gap-2" role="group" aria-label="Kỳ báo cáo">
+              {reportPeriods.map(period => (
+                <button type="button" className="report-period" key={period.label}
+                  aria-pressed={reportMonth === period.value}
+                  onClick={() => setReportMonth(period.value)}>
+                  {period.label}
+                </button>
+              ))}
+            </div>
+            <div className="grid gap-4 md:grid-cols-3">
               <Metric
                 icon={<CircleDollarSign />}
-                label="Tổng doanh thu tháng"
+                label="Doanh thu đơn hoàn thành"
                 value={money(monthRevenue)}
                 tone="blue"
               />
               <Metric
-                icon={<BarChart3 />}
-                label="Đã thu trong tháng"
-                value={money(monthPaid)}
-                tone="orange"
-              />
-              <Metric
                 icon={<ShoppingBag />}
-                label="Đơn trong tháng"
+                label="Đơn hoàn thành"
                 value={`${monthOrders.length} đơn`}
                 tone="green"
               />
               <Metric
                 icon={<History />}
-                label="Còn thiếu trong tháng"
+                label={reportMonth ? "Còn thiếu trong tháng" : "Tổng còn thiếu"}
                 value={money(totalDebt)}
                 tone="red"
               />
@@ -943,10 +1051,10 @@ export default function Home() {
               <section className="panel">
                 <div className="section-title">
                   <BarChart3 size={20} />
-                  <h2>7 đơn gần nhất trong tháng</h2>
+                  <h2>Đơn hoàn thành{reportMonth ? " trong tháng" : ""} ({monthOrders.length})</h2>
                 </div>
                 <div className="space-y-3">
-                  {monthOrders.slice(0, 7).map((order) => (
+                  {monthOrders.map((order) => (
                     <div
                       key={order.id}
                       className="flex items-center gap-3 rounded-xl border border-slate-100 p-3"
@@ -967,7 +1075,7 @@ export default function Home() {
                   ))}
                   {!monthOrders.length && (
                     <p className="py-10 text-center text-slate-500">
-                      Doanh thu sẽ xuất hiện sau khi bạn lưu đơn đầu tiên.
+                      {loading ? "Đang tải đơn hàng…" : "Chưa có đơn hoàn thành trong kỳ này."}
                     </p>
                   )}
                 </div>
@@ -1017,9 +1125,50 @@ export default function Home() {
           )}
         </DialogContent>
       </Dialog>
+      {historyOrder && <OrderHistory order={historyOrder} onClose={() => setHistoryOrder(null)} />}
       <Toaster richColors position="top-right" />
     </main>
   );
+}
+
+type HistoryEntry = {id: number; phase: string; createdAt: string; snapshot: Order & {deletedAt?: string | null}};
+
+function OrderHistory({order, onClose}: {order: Order; onClose: () => void}) {
+  const [entries, setEntries] = useState<HistoryEntry[] | null>(null);
+  const [error, setError] = useState("");
+  useEffect(() => {
+    const controller = new AbortController();
+    async function load() {
+      try {
+        const response = await fetch(`/api/orders?history=${order.id}`, {cache: "no-store", signal: controller.signal});
+        if (!response.ok) throw new Error("Không tải được lịch sử sửa.");
+        const data = await response.json() as {history: HistoryEntry[]};
+        setEntries(data.history);
+      } catch {
+        if (!controller.signal.aborted) setError("Không tải được lịch sử sửa.");
+      }
+    }
+    void load();
+    return () => controller.abort();
+  }, [order.id]);
+  return <Dialog open onOpenChange={open => {if (!open) onClose();}}>
+    <DialogContent className="max-h-[85vh] overflow-y-auto sm:max-w-xl">
+      <DialogHeader><DialogTitle>Lịch sử sửa {order.orderCode}</DialogTitle>
+        <DialogDescription>Các phiên bản đã lưu, mới nhất ở trên.</DialogDescription></DialogHeader>
+      {error || (entries === null ? "Đang tải…" : entries.length === 0 && "Chưa có lịch sử sửa.")}
+      {entries?.map(({id, phase, createdAt, snapshot: s}) => <details key={id} className="rounded-lg border p-3">
+        <summary className="cursor-pointer font-semibold">{phase === "before" ? "Trước thay đổi" : "Sau thay đổi"} · {vietnamDateTime(createdAt)}</summary>
+        <div className="mt-2 space-y-1 text-sm">
+          <p>{s.customerName} · {s.phone} · {s.address}</p>
+          <p>{s.deletedAt ? "Đã xóa" : s.status} · {s.salesChannel} · {s.paymentMethod}</p>
+          {s.items.map((i, n) => <p key={n}>{i.product} {i.detail} × {i.quantity} · {money(i.unitPrice)} · Giảm {money(i.discount)}</p>)}
+          <p>Giảm giá {money(s.discount)} · Phí ship {money(s.shippingFee)}</p>
+          <p>Tổng {money(s.total)} · Đã trả {money(s.paid)} · Còn thiếu {money(s.debt)}</p>
+          {s.note && <p>{s.note}</p>}
+        </div>
+      </details>)}
+    </DialogContent>
+  </Dialog>;
 }
 
 function Invoice({ order }: { order: Order }) {
@@ -1099,7 +1248,7 @@ function Invoice({ order }: { order: Order }) {
               <div className="invoice-item" key={item.id}>
                 <div className="invoice-product-name">
                   <strong>{item.product}</strong>
-                  {item.product === "Lens" && item.detail && (
+                  {lensProducts.includes(item.product) && item.detail && (
                     <span>Độ cận: {item.detail}</span>
                   )}
                 </div>
@@ -1184,6 +1333,7 @@ function SelectField({
         value={value}
         onChange={(e) => onChange(e.target.value)}
       >
+        {!options.includes(value) && <option>{value}</option>}
         {options.map((option) => (
           <option key={option}>{option}</option>
         ))}

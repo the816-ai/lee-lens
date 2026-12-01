@@ -17,6 +17,8 @@ export const orders = sqliteTable("orders", {
   paid: integer("paid").notNull().default(0),
   debt: integer("debt").notNull().default(0),
   note: text("note").notNull().default(""),
+  revision: integer("revision").notNull().default(1),
+  deletedAt: text("deleted_at"),
   createdAt: text("created_at").notNull().default(sql`CURRENT_TIMESTAMP`),
 }, (table) => [index("idx_orders_created_at").on(table.createdAt), index("idx_orders_status").on(table.status)]);
 
@@ -30,3 +32,18 @@ export const orderItems = sqliteTable("order_items", {
   discount: integer("discount").notNull().default(0),
   lineTotal: integer("line_total").notNull(),
 }, (table) => [index("idx_order_items_order_id").on(table.orderId)]);
+
+export const versions = sqliteTable("order_versions", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  orderId: integer("order_id").notNull().references(() => orders.id),
+  operationId: text("operation_id").notNull(),
+  phase: text("phase").notNull(),
+  snapshot: text("snapshot", { mode: "json" }).notNull(),
+  createdAt: text("created_at").notNull(),
+});
+
+export const restoreInfo = sqliteTable("restore_info", {
+  id: integer("id").primaryKey(),
+  siteId: text("site_id").notNull(),
+  exportedAt: text("exported_at").notNull(),
+});
