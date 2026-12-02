@@ -1,9 +1,12 @@
+import { checkManagerRequest } from "../../../lib/shop-access";
 import { env } from "cloudflare:workers";
 import { getDb } from "../../../db";
 import { orders, orderItems, versions, restoreInfo } from "../../../db/schema";
 import { backupSchema, restoreStatements } from "../../../lib/order-backup";
 
-export async function GET() {
+export async function GET(request: Request) {
+  const denied = checkManagerRequest(request);
+  if (denied) return denied;
   const db = getDb();
   const [rows, items, history, meta] = await db.batch([
     db.select().from(orders).orderBy(orders.id),
@@ -22,6 +25,8 @@ export async function GET() {
 }
 
 export async function POST(request: Request) {
+  const denied = checkManagerRequest(request);
+  if (denied) return denied;
   if (request.headers.get("origin") !== new URL(request.url).origin)
     return Response.json({error: "Yêu cầu nhập phải đến từ trang shop."}, {status: 403});
   const result = backupSchema.safeParse(await request.json().catch(() => null));

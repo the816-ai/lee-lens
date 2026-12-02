@@ -1,3 +1,4 @@
+import { checkSalesRequest } from "../../../lib/shop-access";
 import { and, desc, eq, getTableColumns, isNull, sql } from "drizzle-orm";
 import { getDb } from "../../../db";
 import { orderItems, orders, versions } from "../../../db/schema";
@@ -20,6 +21,8 @@ function message(error: unknown) {
 }
 
 export async function GET(request: Request) {
+  const denied = checkSalesRequest(request);
+  if (denied) return denied;
   try {
     const db = getDb();
     const historyId = new URL(request.url).searchParams.get("history");
@@ -28,12 +31,23 @@ export async function GET(request: Request) {
         .where(eq(versions.orderId, Number(historyId))).orderBy(desc(versions.id));
       return Response.json({ history }, { headers: { "Cache-Control": "private, no-store" } });
     }
-    const rows = await db
-      .select()
+    const stamp = await db.get<{ latestOrder: number; latestChange: number }>(sql`
+      SELECT COALESCE((SELECT MAX(id) FROM orders), 0) AS latestOrder,
+             COALESCE((SELECT MAX(id) FROM order_versions), 0) AS latestChange
+    `);
+    const headers = {
+      ETag: `W/"orders-${stamp.latestOrder}-${stamp.latestChange}"`,
+      "Cache-Control": "private, no-store",
+    };
+    if (request.headers.get("If-None-Match") === headers.ETag) {
+      return new Response(null, { status: 304, headers });
+    }
+    const [rows, items] = await db.batch([db.select()
       .from(orders)
       .where(isNull(orders.deletedAt))
-      .orderBy(desc(orders.createdAt), desc(orders.id));
-    const items = await db.select().from(orderItems).orderBy(orderItems.id);
+      .orderBy(desc(orders.createdAt), desc(orders.id)),
+      db.select().from(orderItems).orderBy(orderItems.id),
+    ]);
     return Response.json(
       {
         orders: rows.map((row) => ({
@@ -41,9 +55,7 @@ export async function GET(request: Request) {
           items: items.filter((item) => item.orderId === row.id),
         })),
       },
-      {
-        headers: { "Cache-Control": "no-store, max-age=0" },
-      },
+      { headers },
     );
   } catch (error) {
     return Response.json({ error: message(error) }, { status: 500 });
@@ -51,6 +63,8 @@ export async function GET(request: Request) {
 }
 
 export async function POST(request: Request) {
+  const denied = checkSalesRequest(request);
+  if (denied) return denied;
   try {
     const payload = (await request.json()) as {
       customerName?: string;
@@ -98,10 +112,11 @@ export async function POST(request: Request) {
     const paid = Math.max(0, Number(payload.paid ?? 0));
     const debt = Math.max(0, total - paid);
     const db = getDb();
-    const [order] = await db
+    const orderCode = `DH-${new Date().toISOString().slice(2, 10).replaceAll("-", "")}-${crypto.randomUUID().slice(0, 8).toUpperCase()}`;
+    const insertOrder = db
       .insert(orders)
       .values({
-        orderCode: `DH-${Date.now().toString().slice(-8)}`,
+        orderCode,
         customerName,
         phone: payload.phone?.trim() ?? "",
         address: payload.address?.trim() ?? "",
@@ -119,9 +134,9 @@ export async function POST(request: Request) {
         note: payload.note?.trim() ?? "",
       })
       .returning();
-    await db.insert(orderItems).values(
-      cleanItems.map((item) => ({
-        orderId: order.id,
+    const insertItems = cleanItems.map((item) =>
+      db.insert(orderItems).values({
+        orderId: sql`(SELECT id FROM orders WHERE order_code = ${orderCode})`,
         product: item.product!,
         detail: item.detail?.trim() ?? "",
         quantity: Number(item.quantity),
@@ -132,8 +147,9 @@ export async function POST(request: Request) {
           Number(item.quantity) * Number(item.unitPrice) -
             Number(item.discount ?? 0),
         ),
-      })),
+      }),
     );
+    const [[order]] = await db.batch([insertOrder, ...insertItems]);
     return Response.json({ order }, { status: 201 });
   } catch (error) {
     return Response.json({ error: message(error) }, { status: 500 });
@@ -180,6 +196,8 @@ function mutationError(error: unknown) {
 }
 
 export async function PUT(request: Request) {
+  const denied = checkSalesRequest(request);
+  if (denied) return denied;
   const parsed = editSchema.safeParse(await request.json().catch(() => null));
   if (!parsed.success) return Response.json({error: "Kiểm tra tên khách, sản phẩm, số lượng và số tiền."}, {status: 400});
   const {id, revision, items, ...fields} = parsed.data;
@@ -208,6 +226,8 @@ export async function PUT(request: Request) {
 }
 
 export async function PATCH(request: Request) {
+  const denied = checkSalesRequest(request);
+  if (denied) return denied;
   const parsed = z.object({id: orderKey, revision: orderKey.optional(), status: statuses.optional(),
     paid: nonnegative.optional()}).safeParse(await request.json().catch(() => null));
   if (!parsed.success) return Response.json({error: "Trạng thái hoặc số tiền không hợp lệ."}, {status: 400});
@@ -229,6 +249,8 @@ export async function PATCH(request: Request) {
 }
 
 export async function DELETE(request: Request) {
+  const denied = checkSalesRequest(request);
+  if (denied) return denied;
   const params = new URL(request.url).searchParams;
   const id = Number(params.get("id"));
   if (!Number.isSafeInteger(id) || id <= 0) return Response.json({error: "Mã đơn không hợp lệ."}, {status: 400});

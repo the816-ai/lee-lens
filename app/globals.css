@@ -1098,47 +1098,37 @@ input:focus,
   }
 }
 
+.invoice-paper {
+  display: none;
+}
+
 @media print {
   @page {
     margin: 12mm;
   }
-  body * {
-    visibility: hidden !important;
-  }
-  .invoice-print,
-  .invoice-print * {
-    visibility: visible !important;
-  }
-  .invoice-print {
-    position: static;
-    width: 100%;
+  html:has(.invoice-paper),
+  body:has(> .invoice-paper) {
+    height: auto !important;
+    overflow: visible !important;
+    background: white !important;
+    margin: 0 !important;
     padding: 0 !important;
-    color: #000 !important;
   }
-  .invoice-dialog {
-    position: static !important;
-    inset: auto !important;
-    width: 100% !important;
-    max-width: none !important;
-    max-height: none !important;
-    overflow: visible !important;
-    transform: none !important;
-    border-radius: 0 !important;
-    box-shadow: none !important;
-  }
-  body:has(.invoice-dialog) .app-shell {
+  body:has(> .invoice-paper) > :not(.invoice-paper) {
     display: none !important;
   }
-  .invoice-item {
+  .invoice-paper {
+    display: block;
+    color: #111827;
+    print-color-adjust: exact;
+    -webkit-print-color-adjust: exact;
+  }
+  .invoice-paper .invoice-items {
+    overflow: visible;
+  }
+  .invoice-paper .invoice-item,
+  .invoice-paper .invoice-summary,
+  .invoice-paper .invoice-footer {
     break-inside: avoid;
-  }
-  .invoice-capture {
-    max-height: none !important;
-    overflow: visible !important;
-  }
-  .invoice-actions,
-  [data-slot="dialog-overlay"],
-  [data-slot="dialog-close"] {
-    display: none !important;
   }
 }
