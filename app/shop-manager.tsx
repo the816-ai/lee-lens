@@ -134,10 +134,11 @@ export default function ShopManager({ canManageBackups }: { canManageBackups: bo
   const [allMonths, setAllMonths] = useState(true);
   const [reportMonth, setReportMonth] = useState("");
   const [restoring, setRestoring] = useState(false);
-  const [selectedInvoice, setInvoiceOrder] = useState<Order | null>(null);
-  const invoiceOrder = selectedInvoice
-    ? orders.find(order => order.id === selectedInvoice.id && order.revision >= selectedInvoice.revision) ?? selectedInvoice
-    : null;
+  const [invoiceId, setInvoiceId] = useState<number | null>(null);
+  const invoiceOrder = orders.find(order => order.id === invoiceId);
+  const [syncState, setSyncState] = useState<"loading" | "ok" | "failed">("loading");
+  const createKey = useRef("");
+  const submitLock = useRef(false);
   const [pendingStatuses, setPendingStatuses] = useState<Set<number>>(() => new Set());
   const [creatingInvoiceImage, setCreatingInvoiceImage] = useState(false);
   const invoiceRef = useRef<HTMLDivElement>(null);
@@ -175,14 +176,21 @@ export default function ShopManager({ canManageBackups }: { canManageBackups: bo
         signal: controller.signal,
         headers: ordersTag.current ? { "If-None-Match": ordersTag.current } : {},
       });
-      if (response.status === 304) return;
+      if (controller.signal.aborted) return;
+      if (response.status === 304) {
+        setSyncState("ok");
+        return;
+      }
       const data = await response.json() as { error?: string; orders: Order[] };
       if (!response.ok) throw new Error(data.error);
       if (controller.signal.aborted) return;
       ordersTag.current = response.headers.get("ETag") ?? "";
       setOrders(data.orders);
+      setSyncState("ok");
     } catch (error) {
-      if (!background && ordersRequest.current === controller) toast.error(
+      if (ordersRequest.current !== controller) return;
+      setSyncState("failed");
+      if (!background) toast.error(
         error instanceof Error ? error.message : "Không tải được đơn hàng",
       );
     } finally {
@@ -198,6 +206,11 @@ export default function ShopManager({ canManageBackups }: { canManageBackups: bo
     const refresh = () => {
       if (document.visibilityState === "visible" && navigator.onLine) void loadOrders(true);
     };
+    const offline = () => {
+      ordersRequest.current?.abort();
+      setSyncState("failed");
+    };
+    window.addEventListener("offline", offline);
     const timer = window.setInterval(refresh, 5000);
     document.addEventListener("visibilitychange", refresh);
     window.addEventListener("online", refresh);
@@ -206,6 +219,7 @@ export default function ShopManager({ canManageBackups }: { canManageBackups: bo
       window.clearInterval(timer);
       document.removeEventListener("visibilitychange", refresh);
       window.removeEventListener("online", refresh);
+      window.removeEventListener("offline", offline);
       window.removeEventListener("focus", refresh);
       ordersRequest.current?.abort();
       ordersRequest.current = null;
@@ -221,12 +235,8 @@ export default function ShopManager({ canManageBackups }: { canManageBackups: bo
     [items],
   );
   const total = Math.max(0, subtotal - meta.discount + meta.shippingFee);
-  const debt = Math.max(0, total - meta.paid);
-  useEffect(() => {
-    if (!editing && meta.status === "Đã thanh toán" && meta.paid !== total) {
-      setMeta((current) => ({ ...current, paid: total }));
-    }
-  }, [editing, meta.paid, meta.status, total]);
+  const paid = meta.status === "Đã thanh toán" ? Math.max(total, meta.paid) : meta.paid;
+  const debt = Math.max(0, total - paid);
   const ordersByMonth = useMemo(() => {
     const groups = new Map<string, Order[]>();
     for (const order of orders) {
@@ -353,22 +363,46 @@ export default function ShopManager({ canManageBackups }: { canManageBackups: bo
     setEditing(null);
     setTab("history");
   }
+  function resetCreateKey() {
+    createKey.current = "";
+    try { sessionStorage.removeItem("lee-lens-pending-create"); } catch { /* Storage is optional. */ }
+  }
   const saveOrder = async () => {
+    if (submitLock.current) return;
+    submitLock.current = true;
     setSaving(true);
     try {
+      const headers: Record<string, string> = { "content-type": "application/json" };
+      if (!editing) {
+        if (!createKey.current) {
+          try { createKey.current = sessionStorage.getItem("lee-lens-pending-create") ?? ""; } catch { /* Private browsing. */ }
+          if (!createKey.current) {
+            const date = new Date().toISOString().slice(2, 10).replaceAll("-", "");
+            const random = Array.from(crypto.getRandomValues(new Uint8Array(8)), b => b.toString(16).padStart(2, "0")).join("");
+            createKey.current = date + "-" + random.toUpperCase();
+            try { sessionStorage.setItem("lee-lens-pending-create", createKey.current); } catch { /* Retry in this tab. */ }
+          }
+        }
+        headers["Idempotency-Key"] = createKey.current;
+      }
       const response = await fetch("/api/orders", {
         method: editing ? "PUT" : "POST",
-        headers: { "content-type": "application/json" },
+        headers,
         body: JSON.stringify({
           ...(editing && {id: editing.id, revision: editing.revision}),
           customerName: customer.name,
           phone: customer.phone,
           address: customer.address,
           ...meta,
+          paid,
           items,
         }),
       });
-      const data = await response.json() as { error?: string; order: Order };
+      const data = await response.json() as { error?: string; order: Order; alreadySaved?: boolean };
+      if (!editing && data.alreadySaved) {
+        resetCreateKey();
+        setTab("history");
+      }
       if (response.status === 409) await loadOrders();
       if (!response.ok) throw new Error(data.error);
       if (editing) {
@@ -377,18 +411,9 @@ export default function ShopManager({ canManageBackups }: { canManageBackups: bo
         await loadOrders();
         return;
       }
-      setInvoiceOrder({
-        ...data.order,
-        createdAt: data.order.createdAt ?? new Date().toISOString(),
-        items: items.map((item, index) => ({
-          ...item,
-          id: -(index + 1),
-          lineTotal: Math.max(
-            0,
-            item.quantity * item.unitPrice - item.discount,
-          ),
-        })),
-      });
+      resetCreateKey();
+      setOrders(current => [data.order, ...current.filter(order => order.id !== data.order.id)]);
+      setInvoiceId(data.order.id);
       toast.success(`Đã lưu đơn ${data.order.orderCode}`);
       reset();
       await loadOrders();
@@ -397,6 +422,7 @@ export default function ShopManager({ canManageBackups }: { canManageBackups: bo
         error instanceof Error ? error.message : "Không lưu được đơn hàng",
       );
     } finally {
+      submitLock.current = false;
       setSaving(false);
     }
   };
@@ -521,9 +547,9 @@ export default function ShopManager({ canManageBackups }: { canManageBackups: bo
               </p>
             </div>
           </div>
-          <div className="sync-pill hidden items-center gap-2 px-3.5 py-2 text-sm font-bold sm:flex">
-            <span className="size-2 rounded-full bg-emerald-500" />
-            Dữ liệu đã đồng bộ
+          <div role="status" className="sync-pill flex items-center gap-2 px-2 py-2 text-xs font-bold sm:px-3.5 sm:text-sm">
+            <span className={`size-2 rounded-full ${syncState === "ok" ? "bg-emerald-500" : "bg-amber-500"}`} />
+            {syncState === "ok" ? "Dữ liệu đã đồng bộ" : syncState === "loading" ? "Đang tải đơn…" : "Chưa đồng bộ được"}
           </div>
         </div>
       </header>
@@ -802,7 +828,7 @@ export default function ShopManager({ canManageBackups }: { canManageBackups: bo
                   </div>
                   <NumberField
                     label="Đã cọc / đã trả"
-                    value={meta.paid}
+                    value={paid}
                     onChange={(value) => setMeta({ ...meta, paid: value })}
                   />
                   <div className="debt-row">
@@ -951,6 +977,9 @@ export default function ShopManager({ canManageBackups }: { canManageBackups: bo
                           <Td label="Đã trả">{money(order.paid)}</Td>
                           <Td label="Còn thiếu" alert={order.debt > 0}>
                             {money(order.debt)}
+                            {order.status === "Đã thanh toán" && order.debt > 0 && (
+                              <small className="block">Cần đối chiếu số tiền đã thu trong mục Sửa đơn.</small>
+                            )}
                           </Td>
                           <Td label="Trạng thái">
                             <select
@@ -980,7 +1009,7 @@ export default function ShopManager({ canManageBackups }: { canManageBackups: bo
                                 size="sm"
                                 className="print-order-btn"
                                 disabled={pendingStatuses.has(order.id)}
-                                onClick={() => setInvoiceOrder(order)}
+                                onClick={() => setInvoiceId(order.id)}
                               >
                                 <Printer size={15} />
                                 In đơn
@@ -1127,7 +1156,7 @@ export default function ShopManager({ canManageBackups }: { canManageBackups: bo
       </div>
       <Dialog
         open={Boolean(invoiceOrder)}
-        onOpenChange={(open) => !open && setInvoiceOrder(null)}
+        onOpenChange={(open) => !open && setInvoiceId(null)}
       >
         <DialogContent className="invoice-dialog max-h-[92vh] max-w-2xl overflow-y-auto p-0">
           <DialogHeader className="sr-only">

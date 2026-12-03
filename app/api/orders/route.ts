@@ -5,13 +5,6 @@ import { orderItems, orders, versions } from "../../../db/schema";
 
 import { z } from "zod";
 
-type ItemInput = {
-  product?: string;
-  detail?: string;
-  quantity?: number;
-  unitPrice?: number;
-  discount?: number;
-};
 function message(error: unknown) {
   const text =
     error instanceof Error ? error.message : "Không thể xử lý dữ liệu";
@@ -62,113 +55,79 @@ export async function GET(request: Request) {
   }
 }
 
+const nonnegative = z.number().int().nonnegative().safe();
+const orderKey = z.number().int().positive().safe();
+const statuses = z.enum(["Chưa thanh toán", "Đã thanh toán", "Đang giao", "Hoàn thành", "Hủy đơn"]);
+const itemSchema = z.object({
+  product: z.string().trim().min(1), detail: z.string().default(""),
+  quantity: orderKey, unitPrice: nonnegative, discount: nonnegative.default(0),
+});
+const createSchema = z.object({
+  customerName: z.string().trim().min(1), phone: z.string().trim().default(""),
+  address: z.string().trim().default(""), salesChannel: z.string().default("Facebook"),
+  paymentMethod: z.string().default("Chuyển khoản"), status: statuses.optional(),
+  discount: nonnegative.default(0), shippingFee: nonnegative.default(0),
+  paid: nonnegative.default(0), note: z.string().trim().default(""),
+  items: z.array(itemSchema).min(1),
+});
+const editSchema = createSchema.extend({
+  id: orderKey, revision: orderKey, status: statuses, phone: z.string(), address: z.string(),
+  salesChannel: z.string(), paymentMethod: z.string(), discount: nonnegative, shippingFee: nonnegative,
+  paid: nonnegative, note: z.string(), items: z.array(itemSchema.extend({ id: orderKey.optional() })).min(1),
+});
+
 export async function POST(request: Request) {
   const denied = checkSalesRequest(request);
   if (denied) return denied;
+  const parsed = createSchema.safeParse(await request.json().catch(() => null));
+  if (!parsed.success) {
+    const path = parsed.error.issues[0].path;
+    const error = path[0] === "items" && typeof path[1] === "number"
+      ? `Dòng sản phẩm ${path[1] + 1}: kiểm tra tên, số lượng nguyên dương và số tiền.`
+      : "Kiểm tra tên khách, sản phẩm và số tiền trước khi lưu.";
+    return Response.json({error}, {status: 400});
+  }
+  const key = request.headers.get("Idempotency-Key");
+  if (key !== null && !/^\d{6}-[A-F0-9]{16}$/.test(key))
+    return Response.json({error: "Mã lần lưu không hợp lệ."}, {status: 400});
+  const {items, ...fields} = parsed.data;
+  const lines = items.map(item => ({
+    ...item, lineTotal: Math.max(0, item.quantity * item.unitPrice - item.discount),
+  }));
+  const subtotal = lines.reduce((sum, item) => sum + item.lineTotal, 0);
+  const total = Math.max(0, subtotal - fields.discount + fields.shippingFee);
+  const status = fields.status ?? (fields.paid >= total ? "Đã thanh toán" : "Chưa thanh toán");
+  const paid = status === "Đã thanh toán" ? Math.max(total, fields.paid) : fields.paid;
+  const orderCode = "DH-" + (key ?? `${new Date().toISOString().slice(2, 10).replaceAll("-", "")}-${crypto.randomUUID().slice(0, 8).toUpperCase()}`);
+  const values = {...fields, status, orderCode, subtotal, total, paid, debt: Math.max(0, total - paid)};
+  const db = getDb();
+  const byCode = eq(orders.orderCode, orderCode);
+  const orderId = sql`(SELECT id FROM orders WHERE order_code = ${orderCode})`;
+  const readItems = () => db.select().from(orderItems).where(eq(orderItems.orderId, orderId)).orderBy(orderItems.id);
   try {
-    const payload = (await request.json()) as {
-      customerName?: string;
-      phone?: string;
-      address?: string;
-      salesChannel?: string;
-      paymentMethod?: string;
-      status?: string;
-      discount?: number;
-      shippingFee?: number;
-      paid?: number;
-      note?: string;
-      items?: ItemInput[];
-    };
-    const customerName = payload.customerName?.trim() ?? "";
-    const cleanItems = (payload.items ?? []).filter(
-      (item) =>
-        item.product &&
-        Number(item.quantity) > 0 &&
-        Number(item.unitPrice) >= 0,
-    );
-    if (!customerName)
-      return Response.json(
-        { error: "Vui lòng nhập tên khách hàng." },
-        { status: 400 },
-      );
-    if (!cleanItems.length)
-      return Response.json(
-        { error: "Vui lòng thêm ít nhất một sản phẩm." },
-        { status: 400 },
-      );
-    const subtotal = cleanItems.reduce(
-      (sum, item) =>
-        sum +
-        Math.max(
-          0,
-          Number(item.quantity) * Number(item.unitPrice) -
-            Number(item.discount ?? 0),
-        ),
-      0,
-    );
-    const discount = Math.max(0, Number(payload.discount ?? 0));
-    const shippingFee = Math.max(0, Number(payload.shippingFee ?? 0));
-    const total = Math.max(0, subtotal - discount + shippingFee);
-    const paid = Math.max(0, Number(payload.paid ?? 0));
-    const debt = Math.max(0, total - paid);
-    const db = getDb();
-    const orderCode = `DH-${new Date().toISOString().slice(2, 10).replaceAll("-", "")}-${crypto.randomUUID().slice(0, 8).toUpperCase()}`;
-    const insertOrder = db
-      .insert(orders)
-      .values({
-        orderCode,
-        customerName,
-        phone: payload.phone?.trim() ?? "",
-        address: payload.address?.trim() ?? "",
-        salesChannel: payload.salesChannel ?? "Facebook",
-        paymentMethod: payload.paymentMethod ?? "Chuyển khoản",
-        status:
-          payload.status?.trim() ||
-          (debt > 0 ? "Chưa thanh toán" : "Đã thanh toán"),
-        subtotal,
-        discount,
-        shippingFee,
-        total,
-        paid,
-        debt,
-        note: payload.note?.trim() ?? "",
-      })
-      .returning();
-    const insertItems = cleanItems.map((item) =>
-      db.insert(orderItems).values({
-        orderId: sql`(SELECT id FROM orders WHERE order_code = ${orderCode})`,
-        product: item.product!,
-        detail: item.detail?.trim() ?? "",
-        quantity: Number(item.quantity),
-        unitPrice: Number(item.unitPrice),
-        discount: Number(item.discount ?? 0),
-        lineTotal: Math.max(
-          0,
-          Number(item.quantity) * Number(item.unitPrice) -
-            Number(item.discount ?? 0),
-        ),
-      }),
-    );
-    const [[order]] = await db.batch([insertOrder, ...insertItems]);
-    return Response.json({ order }, { status: 201 });
+    const results = await db.batch([
+      db.insert(orders).values(values).returning(),
+      ...lines.map(line => db.insert(orderItems).values({...line, orderId})),
+      readItems(),
+    ]);
+    return Response.json({order: {...results[0][0], items: results.at(-1)}}, {status: 201});
   } catch (error) {
-    return Response.json({ error: message(error) }, { status: 500 });
+    // The unique order code also serializes simultaneous retries in D1.
+    if (key) {
+      const [[existing], storedLines] = await db.batch([db.select().from(orders).where(byCode), readItems()]);
+      if (existing) {
+        const sameOrder = Object.entries(values).every(([field, value]) =>
+          existing[field as keyof typeof values] === value);
+        const sameLines = storedLines.length === lines.length && lines.every((line, i) =>
+          Object.entries(line).every(([field, value]) => storedLines[i][field as keyof typeof line] === value));
+        if (existing.revision === 1 && !existing.deletedAt && sameOrder && sameLines)
+          return Response.json({order: {...existing, items: storedLines}});
+        return Response.json({error: `Đơn ${orderCode} đã được lưu trước đó. Kiểm tra Lịch sử trước khi tạo đơn khác.`, alreadySaved: true}, {status: 409});
+      }
+    }
+    return Response.json({error: message(error)}, {status: 500});
   }
 }
-
-const nonnegative = z.number().int().nonnegative();
-const orderKey = z.number().int().positive();
-const statuses = z.enum(["Chưa thanh toán", "Đã thanh toán", "Đang giao", "Hoàn thành", "Hủy đơn"]);
-const editSchema = z.object({
-  id: orderKey, revision: orderKey, customerName: z.string().trim().min(1),
-  phone: z.string(), address: z.string(), salesChannel: z.string(),
-  paymentMethod: z.string(), status: statuses, discount: nonnegative,
-  shippingFee: nonnegative, paid: nonnegative, note: z.string(),
-  items: z.array(z.object({
-    id: orderKey.optional(), product: z.string().trim().min(1), detail: z.string(),
-    quantity: orderKey, unitPrice: nonnegative, discount: nonnegative,
-  })).min(1),
-});
 
 // A missing or stale order yields NULL for the required snapshot column.
 // D1 then rolls back the entire batch, including both audit entries.
@@ -208,6 +167,7 @@ export async function PUT(request: Request) {
   }));
   const subtotal = lines.reduce((sum, line) => sum + line.lineTotal, 0);
   const total = Math.max(0, subtotal - fields.discount + fields.shippingFee);
+  const paid = fields.status === "Đã thanh toán" ? Math.max(total, fields.paid) : fields.paid;
   try {
     const existing = await db.select({id: orderItems.id}).from(orderItems).where(eq(orderItems.orderId, id));
     const validIds = new Set(existing.map(line => line.id));
@@ -215,7 +175,7 @@ export async function PUT(request: Request) {
       return Response.json({error: "Dòng sản phẩm đã thay đổi. Hãy mở lại đơn."}, {status: 409});
     const [, updated] = await db.batch([
       snapshot(id, revision, "before", op),
-      db.update(orders).set({...fields, subtotal, total, debt: Math.max(0, total - fields.paid), revision: revision + 1})
+      db.update(orders).set({...fields, subtotal, total, paid, debt: Math.max(0, total - paid), revision: revision + 1})
         .where(eq(orders.id, id)).returning(),
       db.delete(orderItems).where(eq(orderItems.orderId, id)),
       ...lines.map(line => db.insert(orderItems).values(line)),
@@ -236,11 +196,13 @@ export async function PATCH(request: Request) {
   const [current] = await db.select().from(orders).where(and(eq(orders.id, id), isNull(orders.deletedAt)));
   if (!current) return Response.json({error: "Không tìm thấy đơn hàng."}, {status: 404});
   const revision = parsed.data.revision ?? current.revision;
+  const received = paid ?? current.paid;
+  const nextPaid = (status ?? current.status) === "Đã thanh toán" ? Math.max(current.total, received) : received;
   const op = crypto.randomUUID();
   try {
     const [, updated] = await db.batch([
       snapshot(id, revision, "before", op),
-      db.update(orders).set({ status, paid, debt: Math.max(0, current.total - (paid ?? current.paid)), revision: revision + 1 })
+      db.update(orders).set({ status, paid: nextPaid, debt: Math.max(0, current.total - nextPaid), revision: revision + 1 })
         .where(eq(orders.id, id)).returning(),
       snapshot(id, revision + 1, "after", op),
     ]);
