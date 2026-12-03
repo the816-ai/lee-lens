@@ -134,7 +134,11 @@ export default function ShopManager({ canManageBackups }: { canManageBackups: bo
   const [allMonths, setAllMonths] = useState(true);
   const [reportMonth, setReportMonth] = useState("");
   const [restoring, setRestoring] = useState(false);
-  const [invoiceOrder, setInvoiceOrder] = useState<Order | null>(null);
+  const [selectedInvoice, setInvoiceOrder] = useState<Order | null>(null);
+  const invoiceOrder = selectedInvoice
+    ? orders.find(order => order.id === selectedInvoice.id && order.revision >= selectedInvoice.revision) ?? selectedInvoice
+    : null;
+  const [pendingStatuses, setPendingStatuses] = useState<Set<number>>(() => new Set());
   const [creatingInvoiceImage, setCreatingInvoiceImage] = useState(false);
   const invoiceRef = useRef<HTMLDivElement>(null);
   const [selectedMonth, setSelectedMonth] = useState(() => {
@@ -398,6 +402,7 @@ export default function ShopManager({ canManageBackups }: { canManageBackups: bo
   };
   const updateOrderStatus = async (orderToUpdate: Order, status: string) => {
     const {id, revision} = orderToUpdate;
+    setPendingStatuses(current => new Set(current).add(id));
     try {
       const response = await fetch("/api/orders", {
         method: "PATCH",
@@ -430,6 +435,12 @@ export default function ShopManager({ canManageBackups }: { canManageBackups: bo
         error instanceof Error ? error.message : "Không cập nhật được đơn hàng",
       );
       await loadOrders();
+    } finally {
+      setPendingStatuses(current => {
+        const remaining = new Set(current);
+        remaining.delete(id);
+        return remaining;
+      });
     }
   };
   const deleteOrder = async ({id, orderCode, revision}: Order) => {
@@ -944,6 +955,7 @@ export default function ShopManager({ canManageBackups }: { canManageBackups: bo
                           <Td label="Trạng thái">
                             <select
                               className={`history-status-select ${order.status === "Hoàn thành" || order.status === "Đã thanh toán" ? "ok" : order.status === "Hủy đơn" ? "cancel" : "pending"}`}
+                              disabled={pendingStatuses.has(order.id)}
                               value={order.status}
                               onChange={(event) =>
                                 updateOrderStatus(order, event.target.value)
@@ -967,6 +979,7 @@ export default function ShopManager({ canManageBackups }: { canManageBackups: bo
                                 variant="outline"
                                 size="sm"
                                 className="print-order-btn"
+                                disabled={pendingStatuses.has(order.id)}
                                 onClick={() => setInvoiceOrder(order)}
                               >
                                 <Printer size={15} />
@@ -1197,7 +1210,12 @@ function OrderHistory({order, onClose}: {order: Order; onClose: () => void}) {
 }
 
 function Invoice({ order }: { order: Order }) {
-  const paymentComplete = order.debt <= 0;
+  const statusClass = {
+    "Đã thanh toán": "invoice-paid",
+    "Hoàn thành": "invoice-paid",
+    "Chưa thanh toán": "invoice-due",
+    "Hủy đơn": "invoice-due",
+  }[order.status];
   return (
     <article className="invoice-print bg-white text-slate-900">
       <div className="invoice-accent" />
@@ -1249,11 +1267,7 @@ function Invoice({ order }: { order: Order }) {
               </p>
               <p>
                 <span>Trạng thái</span>
-                <strong
-                  className={paymentComplete ? "invoice-paid" : "invoice-due"}
-                >
-                  {paymentComplete ? "Đã thanh toán" : "Chưa thanh toán đủ"}
-                </strong>
+                <strong className={statusClass}>{order.status}</strong>
               </p>
             </div>
           </div>
