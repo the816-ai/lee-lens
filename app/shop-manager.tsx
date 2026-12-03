@@ -45,6 +45,7 @@ import {
 } from "@/components/ui/dialog";
 
 import { lensProducts, products } from "@/lib/products";
+import { paidForStatus, settlesBalance } from "@/lib/payment";
 
 const statuses = [
   "Chưa thanh toán",
@@ -235,7 +236,7 @@ export default function ShopManager({ canManageBackups }: { canManageBackups: bo
     [items],
   );
   const total = Math.max(0, subtotal - meta.discount + meta.shippingFee);
-  const paid = meta.status === "Đã thanh toán" ? Math.max(total, meta.paid) : meta.paid;
+  const paid = paidForStatus(meta.status, total, meta.paid);
   const debt = Math.max(0, total - paid);
   const ordersByMonth = useMemo(() => {
     const groups = new Map<string, Order[]>();
@@ -977,7 +978,7 @@ export default function ShopManager({ canManageBackups }: { canManageBackups: bo
                           <Td label="Đã trả">{money(order.paid)}</Td>
                           <Td label="Còn thiếu" alert={order.debt > 0}>
                             {money(order.debt)}
-                            {order.status === "Đã thanh toán" && order.debt > 0 && (
+                            {settlesBalance(order.status) && order.debt > 0 && (
                               <small className="block">Cần đối chiếu số tiền đã thu trong mục Sửa đơn.</small>
                             )}
                           </Td>

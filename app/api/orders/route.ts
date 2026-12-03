@@ -1,4 +1,5 @@
 import { checkSalesRequest } from "../../../lib/shop-access";
+import { paidForStatus } from "../../../lib/payment";
 import { and, desc, eq, getTableColumns, isNull, sql } from "drizzle-orm";
 import { getDb } from "../../../db";
 import { orderItems, orders, versions } from "../../../db/schema";
@@ -97,7 +98,7 @@ export async function POST(request: Request) {
   const subtotal = lines.reduce((sum, item) => sum + item.lineTotal, 0);
   const total = Math.max(0, subtotal - fields.discount + fields.shippingFee);
   const status = fields.status ?? (fields.paid >= total ? "Đã thanh toán" : "Chưa thanh toán");
-  const paid = status === "Đã thanh toán" ? Math.max(total, fields.paid) : fields.paid;
+  const paid = paidForStatus(status, total, fields.paid);
   const orderCode = "DH-" + (key ?? `${new Date().toISOString().slice(2, 10).replaceAll("-", "")}-${crypto.randomUUID().slice(0, 8).toUpperCase()}`);
   const values = {...fields, status, orderCode, subtotal, total, paid, debt: Math.max(0, total - paid)};
   const db = getDb();
@@ -167,7 +168,7 @@ export async function PUT(request: Request) {
   }));
   const subtotal = lines.reduce((sum, line) => sum + line.lineTotal, 0);
   const total = Math.max(0, subtotal - fields.discount + fields.shippingFee);
-  const paid = fields.status === "Đã thanh toán" ? Math.max(total, fields.paid) : fields.paid;
+  const paid = paidForStatus(fields.status, total, fields.paid);
   try {
     const existing = await db.select({id: orderItems.id}).from(orderItems).where(eq(orderItems.orderId, id));
     const validIds = new Set(existing.map(line => line.id));
@@ -197,7 +198,7 @@ export async function PATCH(request: Request) {
   if (!current) return Response.json({error: "Không tìm thấy đơn hàng."}, {status: 404});
   const revision = parsed.data.revision ?? current.revision;
   const received = paid ?? current.paid;
-  const nextPaid = (status ?? current.status) === "Đã thanh toán" ? Math.max(current.total, received) : received;
+  const nextPaid = paidForStatus(status ?? current.status, current.total, received);
   const op = crypto.randomUUID();
   try {
     const [, updated] = await db.batch([
