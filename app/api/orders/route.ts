@@ -1,4 +1,5 @@
 import { checkSalesRequest } from "../../../lib/shop-access";
+import { calculateOrderTotals } from "../../../lib/order-totals";
 import { paidForStatus } from "../../../lib/payment";
 import { and, desc, eq, getTableColumns, isNull, sql } from "drizzle-orm";
 import { getDb } from "../../../db";
@@ -104,11 +105,9 @@ export async function POST(request: Request) {
   if (key !== null && !/^\d{6}-[A-F0-9]{16}$/.test(key))
     return Response.json({error: "Mã lần lưu không hợp lệ."}, {status: 400});
   const {items, ...fields} = parsed.data;
-  const lines = items.map(item => ({
-    ...item, lineTotal: Math.max(0, item.quantity * item.unitPrice - item.discount),
-  }));
-  const subtotal = lines.reduce((sum, item) => sum + item.lineTotal, 0);
-  const total = Math.max(0, subtotal - fields.discount + fields.shippingFee);
+  const calculated = calculateOrderTotals(items, fields.discount, fields.shippingFee);
+  if (!calculated) return Response.json({error: "Số tiền vượt giới hạn tính chính xác."}, {status: 400});
+  const {lines, subtotal, total} = calculated;
   const status = fields.status ?? (fields.paid >= total ? "Đã thanh toán" : "Chưa thanh toán");
   const paid = paidForStatus(status, total, fields.paid);
   const orderCode = "DH-" + (key ?? `${new Date().toISOString().slice(2, 10).replaceAll("-", "")}-${crypto.randomUUID().slice(0, 8).toUpperCase()}`);
@@ -175,11 +174,9 @@ export async function PUT(request: Request) {
   const {id, revision, items, ...fields} = parsed.data;
   const db = getDb();
   const op = crypto.randomUUID();
-  const lines = items.map(item => ({
-    ...item, orderId: id, lineTotal: Math.max(0, item.quantity * item.unitPrice - item.discount),
-  }));
-  const subtotal = lines.reduce((sum, line) => sum + line.lineTotal, 0);
-  const total = Math.max(0, subtotal - fields.discount + fields.shippingFee);
+  const calculated = calculateOrderTotals(items, fields.discount, fields.shippingFee);
+  if (!calculated) return Response.json({error: "Số tiền vượt giới hạn tính chính xác."}, {status: 400});
+  const {lines, subtotal, total} = calculated;
   const paid = paidForStatus(fields.status, total, fields.paid);
   try {
     const existing = await db.select({id: orderItems.id}).from(orderItems).where(eq(orderItems.orderId, id));
@@ -191,7 +188,7 @@ export async function PUT(request: Request) {
       db.update(orders).set({...fields, subtotal, total, paid, debt: Math.max(0, total - paid), revision: revision + 1})
         .where(eq(orders.id, id)).returning(),
       db.delete(orderItems).where(eq(orderItems.orderId, id)),
-      ...lines.map(line => db.insert(orderItems).values(line)),
+      ...lines.map(line => db.insert(orderItems).values({...line, orderId: id})),
       snapshot(id, revision + 1, "after", op),
     ]);
     return Response.json({order: updated[0]});

@@ -45,6 +45,7 @@ import {
 } from "@/components/ui/dialog";
 
 import { lensProducts, products } from "@/lib/products";
+import { calculateOrderTotals, sumAmounts } from "@/lib/order-totals";
 import { paidForStatus, settlesBalance } from "@/lib/payment";
 
 const statuses = [
@@ -83,12 +84,13 @@ type Order = {
   completedAt?: string | null;
   items: (Item & { id: number; lineTotal: number })[];
 };
-const money = (value: number) =>
+const money = (value: number | string) =>
+  typeof value === "number" && !Number.isSafeInteger(value) ? "—" :
   new Intl.NumberFormat("vi-VN", {
     style: "currency",
     currency: "VND",
     maximumFractionDigits: 0,
-  }).format(value || 0);
+  }).format(typeof value === "string" ? BigInt(value) : value);
 const VIETNAM_TIME_ZONE = "Asia/Ho_Chi_Minh";
 const parseOrderDate = (value: string) => {
   const hasTimeZone = /(?:Z|[+-]\d{2}:?\d{2})$/i.test(value);
@@ -227,18 +229,13 @@ export default function ShopManager({ canManageBackups }: { canManageBackups: bo
       ordersRequest.current = null;
     };
   }, [loadOrders]);
-  const subtotal = useMemo(
-    () =>
-      items.reduce(
-        (sum, item) =>
-          sum + Math.max(0, item.quantity * item.unitPrice - item.discount),
-        0,
-      ),
-    [items],
-  );
-  const total = Math.max(0, subtotal - meta.discount + meta.shippingFee);
+  const calculated = useMemo(() => calculateOrderTotals(items, meta.discount, meta.shippingFee),
+    [items, meta.discount, meta.shippingFee]);
+  const subtotal = calculated?.subtotal ?? NaN;
+  const total = calculated?.total ?? NaN;
   const paid = paidForStatus(meta.status, total, meta.paid);
   const debt = Math.max(0, total - paid);
+  const validAmounts = !!calculated && Number.isSafeInteger(meta.paid) && meta.paid >= 0;
   const ordersByMonth = useMemo(() => {
     const groups = new Map<string, Order[]>();
     for (const order of orders) {
@@ -258,11 +255,10 @@ export default function ShopManager({ canManageBackups }: { canManageBackups: bo
   const monthOrders = reportMonth
     ? completedOrders.filter(order => vietnamMonthKey(order.completionDate) === reportMonth)
     : completedOrders;
-  const monthRevenue = monthOrders.reduce((sum, order) => sum + order.total, 0);
-  const monthPaid = monthOrders.reduce((sum, order) => sum + order.paid, 0);
-  const totalDebt = periodOrders
-    .filter(order => !["Hoàn thành", "Hủy đơn"].includes(order.status.trim()))
-    .reduce((sum, order) => sum + order.debt, 0);
+  const monthRevenue = sumAmounts(monthOrders, order => order.total);
+  const monthPaid = sumAmounts(monthOrders, order => order.paid);
+  const totalDebt = sumAmounts(periodOrders.filter(order => !["Hoàn thành", "Hủy đơn"].includes(order.status.trim())), order => order.debt);
+  const unreconciled = monthOrders.filter(order => order.debt > 0);
   const historyOrders = allMonths ? orders : ordersByMonth.get(selectedMonth) ?? [];
   const reportPeriods = [
     { value: "", label: "Tất cả các tháng" },
@@ -374,7 +370,7 @@ export default function ShopManager({ canManageBackups }: { canManageBackups: bo
     try { sessionStorage.removeItem("lee-lens-pending-create"); } catch { /* Storage is optional. */ }
   }
   const saveOrder = async () => {
-    if (submitLock.current) return;
+    if (submitLock.current || !validAmounts) return;
     submitLock.current = true;
     setSaving(true);
     try {
@@ -742,12 +738,7 @@ export default function ShopManager({ canManageBackups }: { canManageBackups: bo
                         <div className="product-row-total line-total">
                           <span>Thành tiền</span>
                           <strong>
-                            {money(
-                              Math.max(
-                                0,
-                                item.quantity * item.unitPrice - item.discount,
-                              ),
-                            )}
+                            {money(calculated?.lines[index].lineTotal ?? NaN)}
                           </strong>
                         </div>
                       </div>
@@ -834,21 +825,22 @@ export default function ShopManager({ canManageBackups }: { canManageBackups: bo
                   </div>
                   <NumberField
                     label="Đã cọc / đã trả"
-                    value={paid}
+                    value={Number.isFinite(paid) ? paid : meta.paid}
                     onChange={(value) => setMeta({ ...meta, paid: value })}
                   />
                   <div className="debt-row">
                     <Row
-                      label={debt > 0 ? "Còn thiếu" : "Đã thanh toán đủ"}
+                      label={debt === 0 ? "Đã thanh toán đủ" : "Còn thiếu"}
                       value={money(debt)}
                       alert={debt > 0}
                     />
                   </div>
                   {editing && <Field label="Ghi chú"><Input value={meta.note} onChange={e => setMeta({...meta, note: e.target.value})} /></Field>}
+                  {!validAmounts && <p role="alert">Kiểm tra số lượng nguyên dương và số tiền nguyên theo đồng trong giới hạn tính chính xác.</p>}
                   <Button
                     className="save-order-btn mt-1 h-13 w-full text-base font-extrabold"
                     onClick={saveOrder}
-                    disabled={saving}
+                    disabled={saving || !validAmounts}
                   >
                     {saving ? (
                       "Đang lưu đơn..."
@@ -1116,6 +1108,9 @@ export default function ShopManager({ canManageBackups }: { canManageBackups: bo
                 tone="red"
               />
             </div>
+            {unreconciled.length > 0 && <p className="mt-3 text-sm text-amber-800">
+              {unreconciled.length} đơn hoàn thành trong kỳ còn ghi số dư {money(sumAmounts(unreconciled, order => order.debt))} cần đối chiếu với tiền đã thu.
+            </p>}
             <div className="mt-5 grid gap-5 lg:grid-cols-[1fr_380px]">
               <section className="panel">
                 <div className="section-title">
@@ -1501,14 +1496,12 @@ function Metric({
   );
 }
 function ProductBreakdown({ orders }: { orders: Order[] }) {
+  const lines = orders.flatMap(order => order.items);
   const counts = products.map((product) => ({
     product,
-    count: orders
-      .flatMap((order) => order.items)
-      .filter((item) => item.product === product)
-      .reduce((sum, item) => sum + item.quantity, 0),
+    count: sumAmounts(lines.filter(item => item.product === product), item => item.quantity),
   }));
-  const max = Math.max(1, ...counts.map((item) => item.count));
+  const max = Math.max(1, ...counts.map(item => Number(item.count)));
   return (
     <div className="space-y-4">
       {counts.map((item) => (
@@ -1520,7 +1513,7 @@ function ProductBreakdown({ orders }: { orders: Order[] }) {
           <div className="h-2 overflow-hidden rounded-full bg-slate-100">
             <div
               className="h-full rounded-full bg-[#ef7f5a]"
-              style={{ width: `${(item.count / max) * 100}%` }}
+              style={{ width: `${(Number(item.count) / max) * 100}%` }}
             />
           </div>
         </div>
