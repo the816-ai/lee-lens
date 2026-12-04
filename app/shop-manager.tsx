@@ -248,13 +248,7 @@ export default function ShopManager({ canManageBackups }: { canManageBackups: bo
   }, [orders]);
   const currentMonth = vietnamMonthKey(new Date());
   const periodOrders = reportMonth ? ordersByMonth.get(reportMonth) ?? [] : orders;
-  const completedOrders = useMemo(() => orders
-    .filter(order => order.status.trim() === "Hoàn thành")
-    .map(order => ({ ...order, completionDate: parseOrderDate(order.completedAt ?? order.createdAt) }))
-    .sort((a, b) => b.completionDate.getTime() - a.completionDate.getTime() || b.id - a.id), [orders]);
-  const monthOrders = reportMonth
-    ? completedOrders.filter(order => vietnamMonthKey(order.completionDate) === reportMonth)
-    : completedOrders;
+  const monthOrders = periodOrders.filter(order => order.status.trim() === "Hoàn thành");
   const monthRevenue = sumAmounts(monthOrders, order => order.total);
   const monthPaid = sumAmounts(monthOrders, order => order.paid);
   const totalDebt = sumAmounts(periodOrders.filter(order => !["Hoàn thành", "Hủy đơn"].includes(order.status.trim())), order => order.debt);
@@ -262,7 +256,7 @@ export default function ShopManager({ canManageBackups }: { canManageBackups: bo
   const reportPeriods = [
     { value: "", label: "Tất cả các tháng" },
     { value: currentMonth, label: "Tháng hiện tại" },
-    ...Array.from(new Set([...ordersByMonth.keys(), ...completedOrders.map(order => vietnamMonthKey(order.completionDate))])).sort().reverse()
+    ...Array.from(ordersByMonth.keys()).sort().reverse()
       .filter(month => month !== currentMonth)
       .map(month => ({ value: month, label: month.split("-").reverse().join("/") })),
   ];
@@ -1064,7 +1058,7 @@ export default function ShopManager({ canManageBackups }: { canManageBackups: bo
                 <p className="eyebrow">{reportMonth ? "Báo cáo theo tháng" : "Báo cáo doanh thu"}</p>
                 <h2 className="text-xl font-black">{reportMonth ? formatReportMonth(reportMonth) : "Tất cả các tháng"}</h2>
                 <p className="mt-1 text-sm text-slate-500">
-                  Doanh thu được tính vào tháng đơn chuyển sang Hoàn thành, theo giờ Việt Nam.
+                  Đơn Hoàn thành được tính doanh thu theo tháng tạo đơn, theo giờ Việt Nam.
                 </p>
               </div>
               <Input
@@ -1124,7 +1118,7 @@ export default function ShopManager({ canManageBackups }: { canManageBackups: bo
                           {order.customerName}
                         </p>
                         <p className="text-xs text-slate-500">
-                          {order.orderCode} · Hoàn thành {order.completionDate.toLocaleDateString("vi-VN", {timeZone: VIETNAM_TIME_ZONE})}
+                          {order.orderCode} · Ngày tạo {vietnamDate(order.createdAt)}
                         </p>
                       </div>
                       <p className="font-extrabold">{money(order.total)}</p>
