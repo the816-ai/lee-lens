@@ -30,22 +30,34 @@ export async function GET(request: Request) {
              COALESCE((SELECT MAX(id) FROM order_versions), 0) AS latestChange
     `);
     const headers = {
-      ETag: `W/"orders-${stamp.latestOrder}-${stamp.latestChange}"`,
+      ETag: `W/"orders-v2-${stamp.latestOrder}-${stamp.latestChange}"`,
       "Cache-Control": "private, no-store",
     };
     if (request.headers.get("If-None-Match") === headers.ETag) {
       return new Response(null, { status: 304, headers });
     }
-    const [rows, items] = await db.batch([db.select()
+    const status = sql<string>`trim(json_extract(${versions.snapshot}, '$.status'))`;
+    const history = db.select({
+      id: versions.id, orderId: versions.orderId, phase: versions.phase, at: versions.createdAt,
+      status: status.as("recorded_status"),
+      previous: sql<string | null>`lag(${status}) over (partition by ${versions.orderId} order by ${versions.id})`.as("previous_status"),
+    }).from(versions).as("status_history");
+    const [rows, items, completions] = await db.batch([db.select()
       .from(orders)
       .where(isNull(orders.deletedAt))
       .orderBy(desc(orders.createdAt), desc(orders.id)),
       db.select().from(orderItems).orderBy(orderItems.id),
+      db.select({orderId: history.orderId, at: history.at}).from(history)
+        .where(and(eq(history.phase, "after"), eq(history.status, "Hoàn thành"),
+          sql`${history.previous} IS NOT 'Hoàn thành'`))
+        .orderBy(history.id),
     ]);
+    const latestCompletion = new Map(completions.map(event => [event.orderId, event.at]));
     return Response.json(
       {
         orders: rows.map((row) => ({
           ...row,
+          completedAt: row.status.trim() === "Hoàn thành" ? latestCompletion.get(row.id) ?? row.createdAt : null,
           items: items.filter((item) => item.orderId === row.id),
         })),
       },
