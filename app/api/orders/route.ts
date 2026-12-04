@@ -1,6 +1,6 @@
 import { checkSalesRequest } from "../../../lib/shop-access";
 import { calculateOrderTotals } from "../../../lib/order-totals";
-import { paidForStatus } from "../../../lib/payment";
+import { orderBalance, paidForStatus } from "../../../lib/payment";
 import { and, desc, eq, getTableColumns, isNull, sql } from "drizzle-orm";
 import { getDb } from "../../../db";
 import { orderItems, orders, versions } from "../../../db/schema";
@@ -31,7 +31,7 @@ export async function GET(request: Request) {
              COALESCE((SELECT MAX(id) FROM order_versions), 0) AS latestChange
     `);
     const headers = {
-      ETag: `W/"orders-v2-${stamp.latestOrder}-${stamp.latestChange}"`,
+      ETag: `W/"orders-v3-${stamp.latestOrder}-${stamp.latestChange}"`,
       "Cache-Control": "private, no-store",
     };
     if (request.headers.get("If-None-Match") === headers.ETag) {
@@ -58,6 +58,7 @@ export async function GET(request: Request) {
       {
         orders: rows.map((row) => ({
           ...row,
+          ...orderBalance(row),
           completedAt: row.status.trim() === "Hoàn thành" ? latestCompletion.get(row.id) ?? row.createdAt : null,
           items: items.filter((item) => item.orderId === row.id),
         })),
@@ -206,7 +207,7 @@ export async function PATCH(request: Request) {
   const [current] = await db.select().from(orders).where(and(eq(orders.id, id), isNull(orders.deletedAt)));
   if (!current) return Response.json({error: "Không tìm thấy đơn hàng."}, {status: 404});
   const revision = parsed.data.revision ?? current.revision;
-  const received = paid ?? current.paid;
+  const received = paid ?? orderBalance(current).paid;
   const nextPaid = paidForStatus(status ?? current.status, current.total, received);
   const op = crypto.randomUUID();
   try {

@@ -46,7 +46,7 @@ import {
 
 import { lensProducts, products } from "@/lib/products";
 import { calculateOrderTotals, sumAmounts } from "@/lib/order-totals";
-import { paidForStatus, settlesBalance } from "@/lib/payment";
+import { paidForStatus } from "@/lib/payment";
 
 const statuses = [
   "Chưa thanh toán",
@@ -258,7 +258,6 @@ export default function ShopManager({ canManageBackups }: { canManageBackups: bo
   const monthRevenue = sumAmounts(monthOrders, order => order.total);
   const monthPaid = sumAmounts(monthOrders, order => order.paid);
   const totalDebt = sumAmounts(periodOrders.filter(order => !["Hoàn thành", "Hủy đơn"].includes(order.status.trim())), order => order.debt);
-  const unreconciled = monthOrders.filter(order => order.debt > 0);
   const historyOrders = allMonths ? orders : ordersByMonth.get(selectedMonth) ?? [];
   const reportPeriods = [
     { value: "", label: "Tất cả các tháng" },
@@ -975,9 +974,6 @@ export default function ShopManager({ canManageBackups }: { canManageBackups: bo
                           <Td label="Đã trả">{money(order.paid)}</Td>
                           <Td label="Còn thiếu" alert={order.debt > 0}>
                             {money(order.debt)}
-                            {settlesBalance(order.status) && order.debt > 0 && (
-                              <small className="block">Cần đối chiếu số tiền đã thu trong mục Sửa đơn.</small>
-                            )}
                           </Td>
                           <Td label="Trạng thái">
                             <select
@@ -1108,9 +1104,6 @@ export default function ShopManager({ canManageBackups }: { canManageBackups: bo
                 tone="red"
               />
             </div>
-            {unreconciled.length > 0 && <p className="mt-3 text-sm text-amber-800">
-              {unreconciled.length} đơn hoàn thành trong kỳ còn ghi số dư {money(sumAmounts(unreconciled, order => order.debt))} cần đối chiếu với tiền đã thu.
-            </p>}
             <div className="mt-5 grid gap-5 lg:grid-cols-[1fr_380px]">
               <section className="panel">
                 <div className="section-title">
